@@ -1,0 +1,218 @@
+name: Release
+
+# The release pipeline for every Zeepkist mod in this family, kept in one place. A mod repo
+# calls this instead of carrying its own copy - see README.md for the caller.
+#
+# The version comes from the git tag and nowhere else. MinVer turns the same tag into
+# PLUGIN_VERSION, so the plugin, the zip, the tag and the mod.io release cannot drift apart.
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: The assembly name, without .dll. Also names the zip.
+        required: true
+        type: string
+      modio-mod-id:
+        description: The mod's id on mod.io. Pass vars.MODIO_MOD_ID from the caller.
+        required: true
+        type: string
+      modio-game-id:
+        description: Zeepkist's game id on mod.io, looked up once and constant ever since.
+        required: false
+        type: string
+        default: '3213'
+      extra-paths:
+        description: >
+          Extra files or folders to put in the zip beside the DLL, one per line. For a mod
+          that loads something at runtime by relative path - an assets folder, say.
+        required: false
+        type: string
+        default: ''
+    secrets:
+      MODIO_TOKEN:
+        description: An OAuth2 token with the write scope. A read-only API key cannot upload.
+        required: true
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    env:
+      MODIO_TOKEN: ${{ secrets.MODIO_TOKEN }}
+      MODIO_GAME_ID: ${{ inputs.modio-game-id }}
+      MODIO_MOD_ID: ${{ inputs.modio-mod-id }}
+      # Every game has its own API host. The old shared api.mod.io still answers reads but
+      # turns writes away with error_ref 11001, "the deprecated api.mod.io domain" - so a
+      # release would get all the way to the upload before finding out.
+      MODIO_API: https://g-${{ inputs.modio-game-id }}.modapi.io/v1
+      PROJECT: ${{ inputs.project }}
+
+    steps:
+      # fetch-depth: 0 - the version comes from the tags, so they have to be here.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check credentials are configured
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${MODIO_TOKEN:-}" ]   || missing="$missing MODIO_TOKEN(secret)"
+          [ -n "${MODIO_GAME_ID:-}" ] || missing="$missing MODIO_GAME_ID"
+          [ -n "${MODIO_MOD_ID:-}" ]  || missing="$missing MODIO_MOD_ID(variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::Not configured yet, missing:$missing - see Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet tool install --global minver-cli --version 7.* >/dev/null
+          version=$(minver -t v)
+          # An untagged commit gets a height-based pre-release version like 1.1.1-alpha.0.3.
+          # That is the signal that whoever pushed forgot to tag the release commit.
+          case "$version" in
+            *-*)
+              echo "::error::HEAD is not tagged - MinVer resolved $version. Tag the release commit (git tag v1.2.3) and push the tag."
+              exit 1
+              ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $version"
+
+      # Guard A. Written before the build so a missing changelog costs seconds, not a
+      # half-finished release.
+      - name: Extract changelog section
+        id: changelog
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f CHANGELOG.md ]; then
+            echo "::error::CHANGELOG.md is missing"
+            exit 1
+          fi
+          body=$(awk -v v="## $VERSION" '
+            $0 == v          { found = 1; next }
+            found && /^## /  { exit }
+            found            { print }
+          ' CHANGELOG.md | sed '/./,$!d')
+          if [ -z "$body" ]; then
+            echo "::error::CHANGELOG.md has no '## $VERSION' section with any content"
+            exit 1
+          fi
+          {
+            echo "body<<CHANGELOG_EOF"
+            echo "$body"
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # Guard B. mod.io happily accepts a second file carrying a version string it already
+      # has, and then there are two of them and no complaint anywhere.
+      - name: Check the version is not already on mod.io
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          response=$(curl -sS -w '\n%{http_code}' \
+            -H "Authorization: Bearer $MODIO_TOKEN" \
+            -H "Accept: application/json" \
+            "$MODIO_API/games/$MODIO_GAME_ID/mods/$MODIO_MOD_ID/files?_limit=100")
+          status=$(echo "$response" | tail -1)
+          body=$(echo "$response" | sed '$d')
+          if [ "$status" != "200" ]; then
+            echo "::error::mod.io returned $status - 401 means the token is wrong or expired, 403 means it lacks the write scope or you are not a manager of this mod"
+            echo "$body"
+            exit 1
+          fi
+          if echo "$body" | grep -q "\"version\":\"$VERSION\""; then
+            echo "::error::mod.io already has a file for version $VERSION"
+            exit 1
+          fi
+
+      - name: Build
+        run: dotnet build -c Release
+
+      # The DLL sits flat in the zip root - the Zeepkist sideloader creates the per-mod
+      # directory itself and extracts into it, so a folder around the DLL ends up nested twice
+      # and never loads. Anything in extra-paths keeps its own shape, because a mod that reads
+      # it at runtime expects to find it beside the DLL.
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          EXTRA_PATHS: ${{ inputs.extra-paths }}
+        run: |
+          $out = "$env:PROJECT-$env:VERSION.zip"
+          $dll = "bin/Release/net472/$env:PROJECT.dll"
+          if (-not (Test-Path $dll)) {
+            throw "Build produced no $env:PROJECT.dll - is inputs.project the assembly name?"
+          }
+          $files = @($dll)
+          $pdb = "bin/Release/net472/$env:PROJECT.pdb"
+          if (Test-Path $pdb) { $files += $pdb }
+          foreach ($extra in ($env:EXTRA_PATHS -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            if (-not (Test-Path $extra)) {
+              throw "extra-paths lists '$extra', which is not in the repository"
+            }
+            $files += $extra
+          }
+          Compress-Archive -Path $files -DestinationPath $out -Force
+          Write-Host "Packed $out"
+
+      - name: Upload to mod.io
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANGELOG: ${{ steps.changelog.outputs.body }}
+        run: |
+          set -euo pipefail
+          zip="$PROJECT-$VERSION.zip"
+          # filehash lets mod.io reject an upload that was truncated in transit.
+          hash=$(md5sum "$zip" | cut -d' ' -f1)
+          # --form-string for the text fields, -F only for the file. In a -F value curl reads
+          # ";" as the start of a parameter and "@" as a filename, so a changelog with a
+          # semicolon in it arrives truncated at that semicolon and nothing says so.
+          response=$(curl -sS -w '\n%{http_code}' -X POST \
+            -H "Authorization: Bearer $MODIO_TOKEN" \
+            -H "Accept: application/json" \
+            -F "filedata=@$zip" \
+            --form-string "version=$VERSION" \
+            --form-string "changelog=$CHANGELOG" \
+            --form-string "filehash=$hash" \
+            --form-string "active=true" \
+            "$MODIO_API/games/$MODIO_GAME_ID/mods/$MODIO_MOD_ID/files")
+          status=$(echo "$response" | tail -1)
+          body=$(echo "$response" | sed '$d')
+          if [ "$status" != "201" ] && [ "$status" != "200" ]; then
+            echo "::error::mod.io upload failed with $status"
+            echo "$body"
+            exit 1
+          fi
+          echo "Uploaded $zip as version $VERSION"
+
+      # Last, so a GitHub release only ever exists for something that reached mod.io. The tag
+      # itself was pushed by hand - it is what told this run which version to build.
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANGELOG: ${{ steps.changelog.outputs.body }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" \
+            --title "v$VERSION" \
+            --notes "$CHANGELOG" \
+            "$PROJECT-$VERSION.zip"
