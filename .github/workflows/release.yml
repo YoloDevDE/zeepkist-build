@@ -23,14 +23,13 @@ on:
         default: '3213'
       activate:
         description: >
-          Whether the upload becomes the live release straight away. Off by default: the file
-          lands on mod.io where the changelog and the zip can be read back before anyone gets
-          it, and the mod page's *Files* tab is one click from making it live. An inactive
-          upload also fires no MODFILE_CHANGED event, so nobody is told there is an update
-          until you say so.
+          Whether the upload becomes the live release straight away. Pass false to park it on
+          mod.io instead: the changelog and the zip can be read back from the mod page's Files
+          tab before anyone gets it, and an inactive upload fires no MODFILE_CHANGED event, so
+          nobody is told there is an update until you say so.
         required: false
         type: boolean
-        default: false
+        default: true
       extra-paths:
         description: >
           Extra files or folders to put in the zip beside the DLL, one per line. For a mod

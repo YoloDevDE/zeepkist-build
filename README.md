@@ -115,7 +115,6 @@ git checkout release && git merge --ff-only main && git push origin release
 
 The push to `release` is what publishes. Everything before it is reversible.
 
-The upload does not go live on its own. It lands on mod.io as an inactive file, so the changelog
-and the zip can be read back before anyone gets it - and no update notification is sent until
-the file is made live under *Files* on the mod page. Pass `activate: true` from the caller to
-skip that step.
+The upload goes live as it lands. Pass `activate: false` from the caller to park it instead: the
+file shows up under *Files* on the mod page with its changelog, no update notification is sent,
+and making it live is a click once you have read it back.
