@@ -1,0 +1,125 @@
+name: Media
+
+# Puts the mod page's gallery - the screenshots under the description - on mod.io from a folder
+# in the repo. The folder is the gallery: what is in it is what the page shows, in filename
+# order, and a picture deleted here is deleted there.
+#
+# Separate from the thumbnail workflow even though mod.io has one endpoint for both: the logo is
+# one picture that is replaced, the gallery is a set that is synced, and a run that did both
+# would be a run you cannot trigger for one of them.
+on:
+  workflow_call:
+    inputs:
+      modio-mod-id:
+        description: The mod's id on mod.io. Pass vars.MODIO_MOD_ID from the caller.
+        required: true
+        type: string
+      modio-game-id:
+        description: Zeepkist's game id on mod.io, looked up once and constant ever since.
+        required: false
+        type: string
+        default: '3213'
+      path:
+        description: >
+          The folder holding the gallery images. jpg, jpeg and png only - mod.io ignores
+          anything else. They are uploaded in filename order, so a 01-, 02- prefix is how you
+          decide what the page shows first.
+        required: false
+        type: string
+        default: assets/media
+      replace:
+        description: >
+          Whether the gallery ends up as exactly this folder (mod.io's `sync`). False appends
+          instead, which is how you get two copies of every screenshot.
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      MODIO_TOKEN:
+        description: An OAuth2 token with the write scope. A read-only API key cannot upload.
+        required: true
+
+jobs:
+  media:
+    runs-on: ubuntu-latest
+
+    env:
+      MODIO_TOKEN: ${{ secrets.MODIO_TOKEN }}
+      MODIO_GAME_ID: ${{ inputs.modio-game-id }}
+      MODIO_MOD_ID: ${{ inputs.modio-mod-id }}
+      # Every game has its own API host. The old shared api.mod.io still answers reads but
+      # turns writes away with error_ref 11001, "the deprecated api.mod.io domain".
+      MODIO_API: https://g-${{ inputs.modio-game-id }}.modapi.io/v1
+      MEDIA_PATH: ${{ inputs.path }}
+      REPLACE: ${{ inputs.replace }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check credentials are configured
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${MODIO_TOKEN:-}" ]   || missing="$missing MODIO_TOKEN(secret)"
+          [ -n "${MODIO_GAME_ID:-}" ] || missing="$missing MODIO_GAME_ID"
+          [ -n "${MODIO_MOD_ID:-}" ]  || missing="$missing MODIO_MOD_ID(variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::Not configured yet, missing:$missing - see Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+
+      - name: Upload the gallery to mod.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "$MEDIA_PATH" ]; then
+            echo "::error::$MEDIA_PATH does not exist - that is where the gallery images go"
+            exit 1
+          fi
+          mapfile -t files < <(find "$MEDIA_PATH" -maxdepth 1 -type f \
+            \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) | sort)
+          # An empty folder is a mistake, never an instruction. With sync on, sending nothing
+          # would clear the gallery - so a folder emptied by a bad merge would quietly wipe the
+          # mod page. Clearing it on purpose is a job for the mod.io page.
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::$MEDIA_PATH holds no jpg, jpeg or png - refusing to run, since with replace on this would empty the gallery"
+            exit 1
+          fi
+          args=()
+          n=0
+          for file in "${files[@]}"; do
+            # curl reads "," and ";" inside a -F value as syntax of its own, so a name carrying
+            # one arrives as something else entirely, and nothing says so.
+            case "$file" in
+              *[,\;\"]*)
+                echo "::error::$file has a comma, semicolon or quote in its name - rename it"
+                exit 1
+                ;;
+            esac
+            bytes=$(stat -c%s "$file")
+            if [ "$bytes" -gt 8388608 ]; then
+              echo "::error::$file is $((bytes / 1048576))MB - mod.io takes 8MB at most"
+              exit 1
+            fi
+            n=$((n + 1))
+            # image1, image2, ... is the field naming the endpoint looks for. The numbers are
+            # the upload order and therefore the order the gallery shows them in.
+            args+=(-F "image$n=@$file")
+            echo "  image$n <- $file ($((bytes / 1024))KB)"
+          done
+          echo "Uploading $n image(s), replace=$REPLACE"
+          response=$(curl -sS -w '\n%{http_code}' -X POST \
+            -H "Authorization: Bearer $MODIO_TOKEN" \
+            -H "Accept: application/json" \
+            "${args[@]}" \
+            --form-string "sync=$REPLACE" \
+            "$MODIO_API/games/$MODIO_GAME_ID/mods/$MODIO_MOD_ID/media")
+          status=$(echo "$response" | tail -1)
+          body=$(echo "$response" | sed '$d')
+          if [ "$status" != "201" ] && [ "$status" != "200" ]; then
+            echo "::error::mod.io refused the gallery with $status - 401 means the token is wrong or expired, 403 means it lacks the write scope or you are not a manager of this mod, 422 means one of the images was rejected"
+            echo "$body"
+            exit 1
+          fi
+          echo "The mod.io gallery is now $MEDIA_PATH"

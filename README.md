@@ -45,6 +45,51 @@ jobs:
     secrets: inherit
 ```
 
+`.github/workflows/thumbnail.yml` and `.github/workflows/media.yml` in the mod repo, for the
+mod.io page rather than the build. Both are driven by a folder: change a picture, push, and the
+page matches.
+
+```yaml
+name: Thumbnail
+on:
+  push:
+    branches: [ main ]
+    paths: [ 'assets/thumbnail/**' ]
+  workflow_dispatch:
+
+jobs:
+  thumbnail:
+    uses: YoloDevDE/zeepkist-build/.github/workflows/thumbnail.yml@v1
+    with:
+      modio-mod-id: ${{ vars.MODIO_MOD_ID }}
+    secrets: inherit
+```
+
+```yaml
+name: Media
+on:
+  push:
+    branches: [ main ]
+    paths: [ 'assets/media/**' ]
+  workflow_dispatch:
+
+jobs:
+  media:
+    uses: YoloDevDE/zeepkist-build/.github/workflows/media.yml@v1
+    with:
+      modio-mod-id: ${{ vars.MODIO_MOD_ID }}
+    secrets: inherit
+```
+
+`assets/thumbnail` holds exactly one image and becomes the mod's logo. `assets/media` holds the
+gallery and is synced, so what is in the folder is what the page shows, in filename order - and
+a picture deleted there is deleted on mod.io. An empty folder is treated as a mistake and stops
+the run rather than clearing the gallery. Both take jpg, jpeg or png up to 8MB; the logo also
+has to be at least 512x288 and 16 / 9.
+
+Neither runs on release, and neither ships anything in the zip. A new picture is not a new
+version.
+
 `@v1` is a tag in this repo, not a branch. A mod repo picks up a change here when that tag
 moves - which is the point of the whole arrangement, and also the reason to move it
 deliberately rather than pointing everything at `main`.

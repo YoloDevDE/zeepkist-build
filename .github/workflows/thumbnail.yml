@@ -1,0 +1,124 @@
+name: Thumbnail
+
+# Puts the mod's logo on mod.io. Separate from the release pipeline on purpose: a new picture
+# is not a new version, and waiting for the next release to fix a thumbnail nobody likes is a
+# reason not to fix it.
+#
+# mod.io calls it the logo; it is the picture on the mod card, the header of the mod page and
+# the thumbnail the in-game browser shows. There is exactly one of it, and uploading a new one
+# replaces it - there is nothing to delete first.
+on:
+  workflow_call:
+    inputs:
+      modio-mod-id:
+        description: The mod's id on mod.io. Pass vars.MODIO_MOD_ID from the caller.
+        required: true
+        type: string
+      modio-game-id:
+        description: Zeepkist's game id on mod.io, looked up once and constant ever since.
+        required: false
+        type: string
+        default: '3213'
+      path:
+        description: >
+          The folder holding the logo. Exactly one jpg, jpeg or png - the point of a folder
+          rather than a filename is that renaming the picture is not also editing a workflow.
+        required: false
+        type: string
+        default: assets/thumbnail
+    secrets:
+      MODIO_TOKEN:
+        description: An OAuth2 token with the write scope. A read-only API key cannot upload.
+        required: true
+
+jobs:
+  thumbnail:
+    runs-on: ubuntu-latest
+
+    env:
+      MODIO_TOKEN: ${{ secrets.MODIO_TOKEN }}
+      MODIO_GAME_ID: ${{ inputs.modio-game-id }}
+      MODIO_MOD_ID: ${{ inputs.modio-mod-id }}
+      # Every game has its own API host. The old shared api.mod.io still answers reads but
+      # turns writes away with error_ref 11001, "the deprecated api.mod.io domain".
+      MODIO_API: https://g-${{ inputs.modio-game-id }}.modapi.io/v1
+      MEDIA_PATH: ${{ inputs.path }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check credentials are configured
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${MODIO_TOKEN:-}" ]   || missing="$missing MODIO_TOKEN(secret)"
+          [ -n "${MODIO_GAME_ID:-}" ] || missing="$missing MODIO_GAME_ID"
+          [ -n "${MODIO_MOD_ID:-}" ]  || missing="$missing MODIO_MOD_ID(variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::Not configured yet, missing:$missing - see Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+
+      # Every check that can be made without touching mod.io is made here, so a bad picture
+      # costs a failed workflow rather than a broken mod page.
+      - name: Find the logo
+        id: logo
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "$MEDIA_PATH" ]; then
+            echo "::error::$MEDIA_PATH does not exist - that is where the logo goes"
+            exit 1
+          fi
+          mapfile -t files < <(find "$MEDIA_PATH" -maxdepth 1 -type f \
+            \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::$MEDIA_PATH holds no jpg, jpeg or png"
+            exit 1
+          fi
+          # Two pictures is not a choice this workflow gets to make. mod.io holds one logo.
+          if [ "${#files[@]}" -gt 1 ]; then
+            echo "::error::$MEDIA_PATH holds ${#files[@]} images - it must hold exactly one:"
+            printf '::error::  %s\n' "${files[@]}"
+            exit 1
+          fi
+          file="${files[0]}"
+          # curl reads "," and ";" inside a -F value as syntax of its own, so a name carrying
+          # one arrives as something else entirely, and nothing says so.
+          case "$file" in
+            *[,\;\"]*)
+              echo "::error::$file has a comma, semicolon or quote in its name - rename it"
+              exit 1
+              ;;
+          esac
+          bytes=$(stat -c%s "$file")
+          if [ "$bytes" -gt 8388608 ]; then
+            echo "::error::$file is $((bytes / 1048576))MB - mod.io takes 8MB at most"
+            exit 1
+          fi
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "Uploading $file ($((bytes / 1024))KB)"
+
+      # Dimensions are mod.io's call, not this workflow's: at least 512x288 and 16/9 is what
+      # the docs ask for, and a rejected upload changes nothing on the mod page, so the honest
+      # thing is to hand its complaint back rather than to keep a second copy of its rules.
+      - name: Upload to mod.io
+        shell: bash
+        env:
+          FILE: ${{ steps.logo.outputs.file }}
+        run: |
+          set -euo pipefail
+          response=$(curl -sS -w '\n%{http_code}' -X POST \
+            -H "Authorization: Bearer $MODIO_TOKEN" \
+            -H "Accept: application/json" \
+            -F "logo=@$FILE" \
+            "$MODIO_API/games/$MODIO_GAME_ID/mods/$MODIO_MOD_ID/media")
+          status=$(echo "$response" | tail -1)
+          body=$(echo "$response" | sed '$d')
+          if [ "$status" != "201" ] && [ "$status" != "200" ]; then
+            echo "::error::mod.io refused the logo with $status - 401 means the token is wrong or expired, 403 means it lacks the write scope or you are not a manager of this mod, 422 means the image itself was rejected"
+            echo "$body"
+            exit 1
+          fi
+          echo "$FILE is now the mod.io logo"
