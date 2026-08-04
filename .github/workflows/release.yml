@@ -21,6 +21,16 @@ on:
         required: false
         type: string
         default: '3213'
+      activate:
+        description: >
+          Whether the upload becomes the live release straight away. Off by default: the file
+          lands on mod.io where the changelog and the zip can be read back before anyone gets
+          it, and the mod page's *Files* tab is one click from making it live. An inactive
+          upload also fires no MODFILE_CHANGED event, so nobody is told there is an update
+          until you say so.
+        required: false
+        type: boolean
+        default: false
       extra-paths:
         description: >
           Extra files or folders to put in the zip beside the DLL, one per line. For a mod
@@ -176,6 +186,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           CHANGELOG: ${{ steps.changelog.outputs.body }}
+          ACTIVE: ${{ inputs.activate }}
         run: |
           set -euo pipefail
           zip="$PROJECT-$VERSION.zip"
@@ -191,7 +202,7 @@ jobs:
             --form-string "version=$VERSION" \
             --form-string "changelog=$CHANGELOG" \
             --form-string "filehash=$hash" \
-            --form-string "active=true" \
+            --form-string "active=$ACTIVE" \
             "$MODIO_API/games/$MODIO_GAME_ID/mods/$MODIO_MOD_ID/files")
           status=$(echo "$response" | tail -1)
           body=$(echo "$response" | sed '$d')
@@ -201,6 +212,9 @@ jobs:
             exit 1
           fi
           echo "Uploaded $zip as version $VERSION"
+          if [ "$ACTIVE" != "true" ]; then
+            echo "::notice::Not live yet. Read the changelog back on the mod page and set the file live under Files."
+          fi
 
       # Last, so a GitHub release only ever exists for something that reached mod.io. The tag
       # itself was pushed by hand - it is what told this run which version to build.
